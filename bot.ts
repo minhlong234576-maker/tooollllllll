@@ -4,8 +4,31 @@ import Table from 'cli-table3';
 import figlet from 'figlet';
 import { ClientQuest } from './src/client';
 import { Quest } from './src/quest';
+import type { QuestRunStatus } from './src/questManager';
 
-const client = new ClientQuest(process.env.TOKEN as string);
+const TOKEN = process.env.TOKEN?.trim();
+if (!TOKEN || TOKEN === 'TOKEN DISCORD ANDA') {
+	console.error(
+		chalk.red(
+			'❌ Missing or placeholder TOKEN in .env. Please set TOKEN=<your_discord_user_token>.',
+		),
+	);
+	process.exit(1);
+}
+
+const CHECK_INTERVAL_MINUTES = Math.max(
+	1,
+	Number(process.env.CHECK_INTERVAL_MINUTES) || 15,
+);
+const AUTO_CLAIM = process.env.AUTO_CLAIM?.toLowerCase() !== 'false';
+const MAX_CONCURRENT_QUESTS = 2;
+const BANNER = chalk.cyan(
+	figlet.textSync('Auto Quest lfathh', {
+		font: 'Slant',
+	}),
+);
+
+const client = new ClientQuest(TOKEN);
 
 const QUEST_DB: Record<string, { name: string; duration: number }> = {
 	'1432436088508780675': { name: 'R.E.P.O. Monster', duration: 900 },
@@ -66,14 +89,12 @@ const QUEST_DB: Record<string, { name: string; duration: number }> = {
 	'1427829905323724922': { name: 'Bugonia', duration: 114 },
 };
 
-type ActiveQuestStatus = 'Running' | 'Done';
-
 type ActiveQuest = {
 	id: string;
 	name: string;
 	reward: string;
 	remaining: number;
-	status: ActiveQuestStatus;
+	status: QuestRunStatus;
 };
 
 type UserInfo = {
@@ -82,6 +103,31 @@ type UserInfo = {
 };
 
 let activeQuests: ActiveQuest[] = [];
+let recentLogs: string[] = [];
+let isCycleRunning = false;
+let pollTimer: NodeJS.Timeout | null = null;
+let countdownTimer: NodeJS.Timeout | null = null;
+
+function sanitizeText(value: string): string {
+	return value.replace(/[\u0000-\u001F\u007F-\u009F]/g, '').trim();
+}
+
+function sanitizeErrorMessage(err: unknown): string {
+	const raw =
+		(err as { rawError?: { message?: string }; message?: string })?.rawError
+			?.message ??
+		(err as { message?: string })?.message ??
+		'Unknown error';
+	return sanitizeText(String(raw)).replace(
+		/[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{20,}/g,
+		'[REDACTED_TOKEN]',
+	);
+}
+
+function pushLog(msg: string) {
+	recentLogs.push(msg);
+	if (recentLogs.length > 5) recentLogs.shift();
+}
 
 function formatTime(seconds: number): string {
 	if (seconds <= 0) return chalk.bold.green('\u2714 DONE');
@@ -93,7 +139,10 @@ function formatTime(seconds: number): string {
 	return `${hours > 0 ? `${hours}h ` : ''}${minutes}m ${remainingSeconds}s`;
 }
 
-function getQuestData(quest: Quest): {
+function getQuestData(
+	quest: Quest,
+	manager: NonNullable<typeof client.questManager>,
+): {
 	name: string;
 	duration: number;
 	reward: string;
@@ -107,17 +156,17 @@ function getQuestData(quest: Quest): {
 		name = QUEST_DB[questId].name;
 		duration = QUEST_DB[questId].duration;
 	} else if (quest.config?.messages?.quest_name) {
-		name = quest.config.messages.quest_name.trim();
+		name = quest.config.messages.quest_name;
 	} else {
 		name = questId.toString().replace(/_/g, ' ').replace(/-/g, ' ');
 	}
 
-	const tasks = quest.config?.task_config?.tasks;
-	if (tasks) {
-		const firstTaskKey = Object.keys(tasks)[0] as keyof typeof tasks;
-		if (tasks[firstTaskKey]?.target) {
-			duration = tasks[firstTaskKey].target;
-		}
+	const taskType = manager.getTaskType(quest);
+	const taskConfig = manager.getTaskConfig(quest);
+	const taskObj = taskType ? taskConfig?.tasks?.[taskType] : undefined;
+	if (taskObj?.target) {
+		const done = quest.userStatus?.progress?.[taskType!]?.value ?? 0;
+		duration = Math.max(0, taskObj.target - done);
 	}
 
 	const rewards = quest.config?.rewards_config?.rewards;
@@ -129,19 +178,30 @@ function getQuestData(quest: Quest): {
 		}
 	}
 
-	return { name, duration, reward };
+	return {
+		name: sanitizeText(name),
+		duration,
+		reward: sanitizeText(reward),
+	};
 }
 
-function renderScreen(user: UserInfo) {
+function formatStatusBadge(status: QuestRunStatus): string {
+	switch (status) {
+		case 'Running':
+			return chalk.blue('\u25b6 Running');
+		case 'Done':
+			return chalk.green('\u2714 Done');
+		case 'Unsupported':
+			return chalk.yellow('\u26a0 Unsupported');
+		case 'Failed':
+			return chalk.red('\u2716 Failed');
+	}
+}
+
+function renderScreen(user: UserInfo, subtitle = 'SYSTEM RUNNING (AUTO MODE)...') {
 	console.clear();
-	console.log(
-		chalk.cyan(
-			figlet.textSync('Auto Quest lfathh', {
-				font: 'Slant',
-			}),
-		),
-	);
-	console.log(chalk.bold.green('\n\u2705  SYSTEM RUNNING...'));
+	console.log(BANNER);
+	console.log(chalk.bold.green(`\n\u2705  ${subtitle}`));
 
 	const userTable = new Table({
 		head: [chalk.white('User Account'), chalk.white('User ID')],
@@ -152,62 +212,108 @@ function renderScreen(user: UserInfo) {
 			'padding-right': 1,
 		},
 	});
-	userTable.push([chalk.yellow(user.username), chalk.cyan(user.id)]);
+	userTable.push([
+		chalk.yellow(sanitizeText(user.username)),
+		chalk.cyan(sanitizeText(user.id)),
+	]);
 	console.log(userTable.toString());
 
-	const questTable = new Table({
-		head: [
-			chalk.white('No'),
-			chalk.white('Quest Name'),
-			chalk.white('Reward'),
-			chalk.white('Time Left'),
-			chalk.white('Status'),
-		],
-		colWidths: [6, 35, 20, 15, 15],
-		colAligns: ['center', 'left', 'center', 'center', 'center'],
-		style: {
-			border: ['white'],
-		},
-	});
+	if (activeQuests.length > 0) {
+		const questTable = new Table({
+			head: [
+				chalk.white('No'),
+				chalk.white('Quest Name'),
+				chalk.white('Reward'),
+				chalk.white('Time Left'),
+				chalk.white('Status'),
+			],
+			colWidths: [6, 35, 20, 15, 16],
+			colAligns: ['center', 'left', 'center', 'center', 'center'],
+			style: {
+				border: ['white'],
+			},
+		});
 
-	activeQuests.forEach((quest, index) => {
-		let timerColor = chalk.yellow;
-		if (quest.remaining < 60 && quest.remaining > 0) {
-			timerColor = chalk.red;
-		}
+		activeQuests.forEach((quest, index) => {
+			let timerColor = chalk.yellow;
+			if (quest.remaining < 60 && quest.remaining > 0) {
+				timerColor = chalk.red;
+			}
 
-		questTable.push([
-			index + 1,
-			chalk.cyan(quest.name),
-			chalk.magenta(quest.reward),
-			timerColor(formatTime(quest.remaining)),
-			quest.status === 'Running'
-				? chalk.blue('\u25b6 Running')
-				: chalk.green('\u2714 Done'),
-		]);
-	});
+			questTable.push([
+				index + 1,
+				chalk.cyan(quest.name),
+				chalk.magenta(quest.reward),
+				timerColor(formatTime(quest.remaining)),
+				formatStatusBadge(quest.status),
+			]);
+		});
 
-	console.log(chalk.bold.white('\n\u{1F4CB}  LIVE PROGRESS'));
-	console.log(questTable.toString());
-	console.log(chalk.gray('\n>> Press Ctrl+C to stop.'));
+		console.log(chalk.bold.white('\n\u{1F4CB}  LIVE PROGRESS'));
+		console.log(questTable.toString());
+	}
+
+	if (recentLogs.length > 0) {
+		console.log(chalk.bold.white('\n\u{1F4DD}  RECENT EVENTS'));
+		recentLogs.forEach((line) => console.log(line));
+	}
+
+	console.log(
+		chalk.gray(
+			`\n>> Auto-check every ${CHECK_INTERVAL_MINUTES}m | Auto-claim: ${AUTO_CLAIM ? 'ON' : 'OFF'} | Press Ctrl+C to stop.`,
+		),
+	);
 }
 
-client.once(
-	GatewayDispatchEvents.Ready,
-	async ({ data }: { data: { user: UserInfo } }) => {
-		console.log(chalk.cyan('Fetching quests...'));
+async function runWithConcurrency<T, R>(
+	items: T[],
+	limit: number,
+	worker: (item: T) => Promise<R>,
+): Promise<PromiseSettledResult<R>[]> {
+	const results: PromiseSettledResult<R>[] = [];
+	for (let i = 0; i < items.length; i += limit) {
+		const batch = items.slice(i, i + limit);
+		const batchResults = await Promise.allSettled(batch.map(worker));
+		results.push(...batchResults);
+	}
+	return results;
+}
+
+async function runQuestCycle(user: UserInfo) {
+	if (isCycleRunning) return;
+	isCycleRunning = true;
+
+	try {
+		console.log(chalk.cyan('\n🔍 Checking for quests...'));
 		await client.fetchQuests();
-
 		const manager = client.questManager;
-		const validQuests = manager?.filterQuestsValid() ?? [];
+		if (!manager) return;
 
+		if (AUTO_CLAIM) {
+			const preClaimed = await manager.claimAllRewards();
+			preClaimed
+				.filter((c) => c.claimed)
+				.forEach((c) =>
+					pushLog(
+						chalk.green(
+							`🎁 Auto-claimed reward: ${sanitizeText(c.questName)}`,
+						),
+					),
+				);
+		}
+
+		const validQuests = manager.filterQuestsValid();
 		if (validQuests.length === 0) {
-			console.log(chalk.red('\u274c No valid quests found.'));
+			activeQuests = [];
+			renderScreen(
+				user,
+				`IDLE - No new quests. Next check in ${CHECK_INTERVAL_MINUTES}m...`,
+			);
 			return;
 		}
 
 		activeQuests = validQuests.map((quest) => {
-			const details = getQuestData(quest);
+			const details = getQuestData(quest, manager);
 			return {
 				id: quest.id,
 				name: details.name,
@@ -217,24 +323,55 @@ client.once(
 			};
 		});
 
-		const intervalId = setInterval(() => {
+		countdownTimer = setInterval(() => {
 			activeQuests.forEach((quest) => {
-				if (quest.remaining > 0) quest.remaining--;
-				else quest.status = 'Done';
+				if (quest.status === 'Running' && quest.remaining > 0) {
+					quest.remaining--;
+				}
 			});
-			renderScreen(data.user);
+			renderScreen(user);
 		}, 1000);
 
-		const results = await Promise.allSettled(
-			validQuests.map((quest) => manager!.doingQuest(quest)),
+		const results = await runWithConcurrency(
+			validQuests,
+			MAX_CONCURRENT_QUESTS,
+			(quest) =>
+				manager.doingQuest(quest, {
+					autoClaim: AUTO_CLAIM,
+					onProgress: (questId, remaining, status) => {
+						const item = activeQuests.find((q) => q.id === questId);
+						if (item) {
+							item.remaining = remaining;
+							item.status = status;
+						}
+					},
+				}),
 		);
 
-		clearInterval(intervalId);
-		renderScreen(data.user);
+		if (countdownTimer) {
+			clearInterval(countdownTimer);
+			countdownTimer = null;
+		}
+
+		results.forEach((result, index) => {
+			const item = activeQuests[index];
+			if (!item) return;
+			if (result.status === 'fulfilled') {
+				item.remaining = 0;
+				item.status = 'Done';
+			} else if (item.status === 'Running') {
+				item.status = 'Failed';
+			}
+		});
+
+		renderScreen(
+			user,
+			`CYCLE FINISHED - Next check in ${CHECK_INTERVAL_MINUTES}m...`,
+		);
 
 		console.log(chalk.bold.white('\n\u2705  FINAL EXECUTION REPORT'));
 		const reportTable = new Table({
-			head: ['Quest', 'Result', 'Reward'],
+			head: ['Quest', 'Result', 'Detail'],
 			style: { border: ['white'] },
 		});
 
@@ -243,32 +380,88 @@ client.once(
 			if (!currentQuest) return;
 
 			if (result.status === 'fulfilled') {
-				const fulfilledResult =
-					result as PromiseFulfilledResult<unknown>;
-				const rewardValue =
-					fulfilledResult.value ??
-					currentQuest.reward ??
-					'Completed';
+				const detail = result.value || currentQuest.reward || 'Completed';
 				reportTable.push([
 					currentQuest.name,
 					chalk.green('SUCCESS'),
-					chalk.yellow(String(rewardValue)),
+					chalk.yellow(sanitizeText(String(detail))),
 				]);
 			} else {
-				const reasonMessage =
-					(result.reason as { message?: string })?.message ||
-					'Unknown Error';
+				const reasonMessage = sanitizeErrorMessage(result.reason);
 				reportTable.push([
 					currentQuest.name,
-					chalk.red('FAILED'),
-					chalk.red(reasonMessage.substring(0, 20)),
+					chalk.red(currentQuest.status.toUpperCase()),
+					chalk.red(reasonMessage.substring(0, 36)),
 				]);
 			}
 		});
 
 		console.log(reportTable.toString());
-		console.log(chalk.green('\u2728 All tasks finished.'));
+	} catch (err: any) {
+		const status = err?.status ?? err?.rawError?.code;
+		if (status === 401) {
+			console.error(
+				chalk.red(
+					'\n❌ Discord returned 401 Unauthorized. Please update TOKEN in .env and restart.',
+				),
+			);
+			process.exit(1);
+		}
+		console.error(
+			chalk.yellow(
+				`\n⚠️ Quest cycle error: ${sanitizeErrorMessage(err)}. Will retry next cycle.`,
+			),
+		);
+	} finally {
+		if (countdownTimer) {
+			clearInterval(countdownTimer);
+			countdownTimer = null;
+		}
+		isCycleRunning = false;
+	}
+}
+
+function handleFatalAuthError(err: unknown) {
+	const status = (err as any)?.status;
+	const msg = sanitizeErrorMessage(err);
+	if (status === 401 || msg.includes('Authentication failed')) {
+		console.error(
+			chalk.red(
+				'\n❌ Discord authentication failed. Your TOKEN in .env is invalid or expired. Update TOKEN and run again.',
+			),
+		);
+		process.exit(1);
+	}
+	console.error(chalk.yellow('⚠️ Gateway/Client error:'), msg);
+}
+
+client.on('error', handleFatalAuthError);
+client.websocketManager.on('error', (err) => handleFatalAuthError(err?.error ?? err));
+
+client.once(
+	GatewayDispatchEvents.Ready,
+	async ({ data }: { data: { user: UserInfo } }) => {
+		await runQuestCycle(data.user);
+		pollTimer = setInterval(
+			() => void runQuestCycle(data.user),
+			CHECK_INTERVAL_MINUTES * 60 * 1000,
+		);
 	},
 );
+
+async function shutdown() {
+	if (pollTimer) clearInterval(pollTimer);
+	if (countdownTimer) clearInterval(countdownTimer);
+	try {
+		await client.websocketManager.destroy();
+	} catch {
+		// Ignore teardown errors
+	}
+	console.log(chalk.gray('\n👋 Shutting down Auto-Quest bot...'));
+	process.exit(0);
+}
+
+process.on('SIGINT', () => void shutdown());
+process.on('SIGTERM', () => void shutdown());
 
 client.connect();

@@ -7,6 +7,10 @@ import { QuestManager } from './questManager';
 import { AllQuestsResponse } from './interface';
 import { Constants } from './constants';
 
+const SUPER_PROPERTIES_B64 = Buffer.from(
+	JSON.stringify(Constants.Properties),
+).toString('base64');
+
 async function makeRequest(
 	url: string,
 	init: RequestInit,
@@ -22,30 +26,22 @@ async function makeRequest(
 				myHeaders.get('Authorization')!.replace('Bot ', ''),
 			);
 		}
-		myHeaders.append('accept-language', 'vi');
-		myHeaders.append('origin', 'https://discord.com');
-		myHeaders.append('pragma', 'no-cache');
-		myHeaders.append('priority', 'u=1, i');
-		myHeaders.append('referer', 'https://discord.com/channels/@me');
-		myHeaders.append(
-			'sec-ch-ua',
-			'"Not)A;Brand";v="8", "Chromium";v="138"',
-		);
-		myHeaders.append('sec-ch-ua-mobile', '?0');
-		myHeaders.append('sec-ch-ua-platform', '"Windows"');
-		myHeaders.append('sec-fetch-dest', 'empty');
-		myHeaders.append('sec-fetch-mode', 'cors');
-		myHeaders.append('sec-fetch-site', 'same-origin');
-		myHeaders.append('x-debug-options', 'bugReporterEnabled');
-		myHeaders.append('x-discord-locale', 'en-US');
-		myHeaders.append('x-discord-timezone', 'Asia/Saigon');
-		myHeaders.append(
-			'x-super-properties',
-			Buffer.from(JSON.stringify(Constants.Properties)).toString(
-				'base64',
-			),
-		);
-		init.headers = myHeaders;
+		myHeaders.set('accept-language', 'vi');
+		myHeaders.set('origin', 'https://discord.com');
+		myHeaders.set('pragma', 'no-cache');
+		myHeaders.set('priority', 'u=1, i');
+		myHeaders.set('referer', 'https://discord.com/channels/@me');
+		myHeaders.set('sec-ch-ua', '"Not)A;Brand";v="8", "Chromium";v="138"');
+		myHeaders.set('sec-ch-ua-mobile', '?0');
+		myHeaders.set('sec-ch-ua-platform', '"Windows"');
+		myHeaders.set('sec-fetch-dest', 'empty');
+		myHeaders.set('sec-fetch-mode', 'cors');
+		myHeaders.set('sec-fetch-site', 'same-origin');
+		myHeaders.set('x-debug-options', 'bugReporterEnabled');
+		myHeaders.set('x-discord-locale', 'en-US');
+		myHeaders.set('x-discord-timezone', 'Asia/Saigon');
+		myHeaders.set('x-super-properties', SUPER_PROPERTIES_B64);
+		init.headers = Object.fromEntries(myHeaders.entries());
 	}
 	return DefaultRestOptions.makeRequest(url, init);
 }

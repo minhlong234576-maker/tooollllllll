@@ -1,6 +1,4 @@
-import type {
-	Quest as QuestShape,
-} from './interface';
+import type { Quest as QuestShape } from './interface';
 
 export class Quest {
 	private readonly data: QuestShape;
@@ -21,7 +19,7 @@ export class Quest {
 		return this.data.config;
 	}
 
-	get userStatus(){
+	get userStatus() {
 		return this.data.user_status;
 	}
 
@@ -34,22 +32,27 @@ export class Quest {
 	}
 
 	isExpired(reference: Date = new Date()): boolean {
-		return reference.getTime() > new Date(this.data.config.expires_at).getTime();
+		const expiresAt = this.data.config?.expires_at;
+		if (!expiresAt) return false;
+		const expiresMs = Date.parse(expiresAt);
+		return !Number.isNaN(expiresMs) && reference.getTime() > expiresMs;
 	}
 
 	isCompleted(): boolean {
 		return Boolean(this.userStatus?.completed_at);
 	}
 
-    isEnrolledQuest(): boolean {
-        return Boolean(this.userStatus?.enrolled_at);
-    }
+	isEnrolledQuest(): boolean {
+		return Boolean(this.userStatus?.enrolled_at);
+	}
 
 	hasClaimedRewards(): boolean {
 		return Boolean(this.userStatus?.claimed_at);
 	}
 
-    updateUserStatus(userStatus: QuestShape["user_status"]) {
-        this.data.user_status = userStatus;
-    }
+	updateUserStatus(userStatus: QuestShape['user_status']) {
+		if (userStatus) {
+			this.data.user_status = userStatus;
+		}
+	}
 }
